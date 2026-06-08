@@ -1,0 +1,405 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { motion } from "framer-motion";
+import { Card, CardContent } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Slider } from "@/components/ui/slider";
+import { Play, Pause, RotateCcw, Zap, Activity, Waves, Gauge } from "lucide-react";
+
+export default function SupplyChainDoublePendulumSimulator() {
+  const canvasRef = useRef(null);
+  const frameRef = useRef(null);
+  const trailRef = useRef([]);
+  const lastTimeRef = useRef(null);
+
+  const [running, setRunning] = useState(true);
+  const [showTrail, setShowTrail] = useState(true);
+  const [showGhost, setShowGhost] = useState(true);
+  const [params, setParams] = useState({
+    theta1: 80,
+    theta2: 105,
+    omega1: 0,
+    omega2: 0,
+    l1: 155,
+    l2: 145,
+    m1: 18,
+    m2: 22,
+    gravity: 9.81,
+    damping: 0.006,
+    coupling: 1.0,
+    demandShock: 0.0,
+    supplyLag: 0.0,
+    sensitivity: 1.0,
+  });
+
+  const [state, setState] = useState(() => ({
+    a1: degToRad(80),
+    a2: degToRad(105),
+    v1: 0,
+    v2: 0,
+    ghostA1: degToRad(80.4),
+    ghostA2: degToRad(105.4),
+    ghostV1: 0,
+    ghostV2: 0,
+  }));
+
+  function degToRad(d) {
+    return (d * Math.PI) / 180;
+  }
+
+  function reset(nextParams = params) {
+    trailRef.current = [];
+    setState({
+      a1: degToRad(nextParams.theta1),
+      a2: degToRad(nextParams.theta2),
+      v1: nextParams.omega1,
+      v2: nextParams.omega2,
+      ghostA1: degToRad(nextParams.theta1 + 0.4),
+      ghostA2: degToRad(nextParams.theta2 + 0.4),
+      ghostV1: nextParams.omega1,
+      ghostV2: nextParams.omega2,
+    });
+  }
+
+  function updateParam(key, value) {
+    const val = Array.isArray(value) ? value[0] : value;
+    setParams((p) => {
+      const np = { ...p, [key]: val };
+      if (["theta1", "theta2", "omega1", "omega2"].includes(key)) {
+        setTimeout(() => reset(np), 0);
+      }
+      return np;
+    });
+  }
+
+  function derivatives(s, p) {
+    const m1 = p.m1;
+    const m2 = p.m2;
+    const L1 = p.l1 / 100;
+    const L2 = p.l2 / 100;
+    const g = p.gravity * (1 + p.demandShock / 100);
+    const damp = p.damping;
+    const c = p.coupling;
+    const lag = p.supplyLag / 100;
+    const sens = p.sensitivity;
+
+    const a1 = s.a1;
+    const a2 = s.a2;
+    const v1 = s.v1;
+    const v2 = s.v2;
+
+    // Standard double pendulum angular acceleration, adapted with coupling/sensitivity/lag controls.
+    const delta = a1 - a2;
+    const den1 = L1 * (2 * m1 + m2 - m2 * Math.cos(2 * delta));
+    const den2 = L2 * (2 * m1 + m2 - m2 * Math.cos(2 * delta));
+
+    let n1 = -g * (2 * m1 + m2) * Math.sin(a1);
+    n1 -= m2 * g * Math.sin(a1 - 2 * a2);
+    n1 -= 2 * Math.sin(delta) * m2 * (v2 * v2 * L2 + v1 * v1 * L1 * Math.cos(delta));
+    let acc1 = n1 / den1;
+
+    let n2 = 2 * Math.sin(delta);
+    n2 *= v1 * v1 * L1 * (m1 + m2) + g * (m1 + m2) * Math.cos(a1) + v2 * v2 * L2 * m2 * Math.cos(delta);
+    let acc2 = n2 / den2;
+
+    // Supply-chain metaphor controls.
+    acc2 *= c * sens;
+    acc1 *= 1 + 0.15 * c;
+    acc2 *= 1 + lag;
+
+    acc1 -= damp * v1;
+    acc2 -= damp * v2;
+
+    return { da1: v1, da2: v2, dv1: acc1, dv2: acc2 };
+  }
+
+  function stepRK4(s, p, dt) {
+    const k1 = derivatives(s, p);
+    const s2 = {
+      a1: s.a1 + k1.da1 * dt * 0.5,
+      a2: s.a2 + k1.da2 * dt * 0.5,
+      v1: s.v1 + k1.dv1 * dt * 0.5,
+      v2: s.v2 + k1.dv2 * dt * 0.5,
+    };
+    const k2 = derivatives(s2, p);
+    const s3 = {
+      a1: s.a1 + k2.da1 * dt * 0.5,
+      a2: s.a2 + k2.da2 * dt * 0.5,
+      v1: s.v1 + k2.dv1 * dt * 0.5,
+      v2: s.v2 + k2.dv2 * dt * 0.5,
+    };
+    const k3 = derivatives(s3, p);
+    const s4 = {
+      a1: s.a1 + k3.da1 * dt,
+      a2: s.a2 + k3.da2 * dt,
+      v1: s.v1 + k3.dv1 * dt,
+      v2: s.v2 + k3.dv2 * dt,
+    };
+    const k4 = derivatives(s4, p);
+
+    return {
+      a1: s.a1 + (dt / 6) * (k1.da1 + 2 * k2.da1 + 2 * k3.da1 + k4.da1),
+      a2: s.a2 + (dt / 6) * (k1.da2 + 2 * k2.da2 + 2 * k3.da2 + k4.da2),
+      v1: s.v1 + (dt / 6) * (k1.dv1 + 2 * k2.dv1 + 2 * k3.dv1 + k4.dv1),
+      v2: s.v2 + (dt / 6) * (k1.dv2 + 2 * k2.dv2 + 2 * k3.dv2 + k4.dv2),
+    };
+  }
+
+  function coords(a1, a2, p, w, h) {
+    const ox = w / 2;
+    const oy = 86;
+    const x1 = ox + p.l1 * Math.sin(a1);
+    const y1 = oy + p.l1 * Math.cos(a1);
+    const x2 = x1 + p.l2 * Math.sin(a2);
+    const y2 = y1 + p.l2 * Math.cos(a2);
+    return { ox, oy, x1, y1, x2, y2 };
+  }
+
+  function drawPendulum(ctx, c, p, alpha = 1, ghost = false) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = ghost ? "#94a3b8" : "#0f172a";
+    ctx.lineWidth = ghost ? 3 : 5;
+    ctx.beginPath();
+    ctx.moveTo(c.ox, c.oy);
+    ctx.lineTo(c.x1, c.y1);
+    ctx.lineTo(c.x2, c.y2);
+    ctx.stroke();
+
+    ctx.fillStyle = ghost ? "#94a3b8" : "#2563eb";
+    ctx.beginPath();
+    ctx.arc(c.x1, c.y1, Math.max(7, p.m1 / 2), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = ghost ? "#64748b" : "#f97316";
+    ctx.beginPath();
+    ctx.arc(c.x2, c.y2, Math.max(8, p.m2 / 2), 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#111827";
+    ctx.beginPath();
+    ctx.arc(c.ox, c.oy, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function draw() {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.floor(rect.width * dpr) || canvas.height !== Math.floor(rect.height * dpr)) {
+      canvas.width = Math.floor(rect.width * dpr);
+      canvas.height = Math.floor(rect.height * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const w = rect.width;
+    const h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const gradient = ctx.createLinearGradient(0, 0, w, h);
+    gradient.addColorStop(0, "#eff6ff");
+    gradient.addColorStop(0.5, "#f8fafc");
+    gradient.addColorStop(1, "#fff7ed");
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.strokeStyle = "rgba(15, 23, 42, 0.08)";
+    ctx.lineWidth = 1;
+    for (let x = 0; x < w; x += 38) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+      ctx.stroke();
+    }
+    for (let y = 0; y < h; y += 38) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+
+    const c = coords(state.a1, state.a2, params, w, h);
+    const gc = coords(state.ghostA1, state.ghostA2, params, w, h);
+
+    if (showTrail) {
+      trailRef.current.push({ x: c.x2, y: c.y2 });
+      if (trailRef.current.length > 420) trailRef.current.shift();
+      ctx.beginPath();
+      trailRef.current.forEach((pt, i) => {
+        if (i === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+      });
+      ctx.strokeStyle = "rgba(249, 115, 22, 0.55)";
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }
+
+    if (showGhost) drawPendulum(ctx, gc, params, 0.35, true);
+    drawPendulum(ctx, c, params, 1, false);
+
+    ctx.font = "13px Inter, system-ui, sans-serif";
+    ctx.fillStyle = "rgba(15,23,42,0.78)";
+    ctx.fillText("θ₁ = Demand deviation angle", 18, 28);
+    ctx.fillText("θ₂ = Supply response angle", 18, 50);
+  }
+
+  useEffect(() => {
+    function animate(t) {
+      if (!lastTimeRef.current) lastTimeRef.current = t;
+      const elapsed = Math.min((t - lastTimeRef.current) / 1000, 0.032);
+      lastTimeRef.current = t;
+
+      if (running) {
+        const dt = Math.min(0.016, elapsed || 0.016);
+        setState((s) => {
+          const base = stepRK4({ a1: s.a1, a2: s.a2, v1: s.v1, v2: s.v2 }, params, dt);
+          const ghost = stepRK4({ a1: s.ghostA1, a2: s.ghostA2, v1: s.ghostV1, v2: s.ghostV2 }, params, dt);
+          return { ...base, ghostA1: ghost.a1, ghostA2: ghost.a2, ghostV1: ghost.v1, ghostV2: ghost.v2 };
+        });
+      }
+      draw();
+      frameRef.current = requestAnimationFrame(animate);
+    }
+    frameRef.current = requestAnimationFrame(animate);
+    return () => cancelAnimationFrame(frameRef.current);
+  }, [running, params, showTrail, showGhost, state]);
+
+  const metrics = useMemo(() => {
+    const demandDeviation = Math.abs(Math.sin(state.a1)) * 100;
+    const supplyReaction = Math.abs(Math.sin(state.a2)) * params.sensitivity * params.coupling * 100;
+    const amplification = supplyReaction / Math.max(1, demandDeviation);
+    return {
+      demandDeviation: demandDeviation.toFixed(1),
+      supplyReaction: supplyReaction.toFixed(1),
+      amplification: amplification.toFixed(2),
+    };
+  }, [state, params]);
+
+  const SliderRow = ({ label, sub, value, min, max, step = 1, param, unit = "" }) => (
+    <div className="space-y-2">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="text-sm font-semibold text-slate-800">{label}</div>
+          <div className="text-xs text-slate-500">{sub}</div>
+        </div>
+        <div className="rounded-full bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-700">
+          {Number(value).toFixed(step < 1 ? 2 : 0)}{unit}
+        </div>
+      </div>
+      <Slider value={[value]} min={min} max={max} step={step} onValueChange={(v) => updateParam(param, v)} />
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-950 p-5 text-slate-100">
+      <div className="mx-auto max-w-7xl space-y-5">
+        <motion.div initial={{ opacity: 0, y: -12 }} animate={{ opacity: 1, y: 0 }} className="grid gap-4 lg:grid-cols-[1.3fr_0.7fr]">
+          <div>
+            <div className="inline-flex items-center gap-2 rounded-full bg-blue-500/15 px-3 py-1 text-sm text-blue-200 ring-1 ring-blue-400/30">
+              <Waves className="h-4 w-4" /> Supply Chain Chaos Visualiser
+            </div>
+            <h1 className="mt-3 text-3xl font-bold tracking-tight md:text-5xl">Double Pendulum Model for Supply Chain Variation</h1>
+            <p className="mt-3 max-w-3xl text-base leading-7 text-slate-300">
+              Pendulum 1 represents demand-side movement; Pendulum 2 represents supply-side response. θ₁ is market deviation from plan, θ₂ is operational reaction. Use the levers to see how lead time, mass, damping, coupling and sensitivity can convert adaptation into bullwhip-style amplification.
+            </p>
+          </div>
+          <Card className="border-slate-800 bg-slate-900/70 shadow-2xl">
+            <CardContent className="grid grid-cols-3 gap-3 p-4">
+              <div className="rounded-2xl bg-blue-500/10 p-3 ring-1 ring-blue-400/20">
+                <Activity className="mb-2 h-5 w-5 text-blue-300" />
+                <div className="text-xs text-slate-400">θ₁ Demand deviation</div>
+                <div className="text-2xl font-bold text-blue-100">{metrics.demandDeviation}%</div>
+              </div>
+              <div className="rounded-2xl bg-orange-500/10 p-3 ring-1 ring-orange-400/20">
+                <Zap className="mb-2 h-5 w-5 text-orange-300" />
+                <div className="text-xs text-slate-400">θ₂ Supply reaction</div>
+                <div className="text-2xl font-bold text-orange-100">{metrics.supplyReaction}%</div>
+              </div>
+              <div className="rounded-2xl bg-emerald-500/10 p-3 ring-1 ring-emerald-400/20">
+                <Gauge className="mb-2 h-5 w-5 text-emerald-300" />
+                <div className="text-xs text-slate-400">Amplification</div>
+                <div className="text-2xl font-bold text-emerald-100">{metrics.amplification}×</div>
+              </div>
+            </CardContent>
+          </Card>
+        </motion.div>
+
+        <div className="grid gap-5 lg:grid-cols-[1.35fr_0.65fr]">
+          <Card className="overflow-hidden border-slate-800 bg-white shadow-2xl">
+            <CardContent className="p-0">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-slate-50 px-4 py-3">
+                <div>
+                  <div className="font-semibold text-slate-900">Live model</div>
+                  <div className="text-sm text-slate-500">Blue bob = demand system, orange bob = supply response</div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button onClick={() => setRunning(!running)} className="rounded-2xl">
+                    {running ? <Pause className="mr-2 h-4 w-4" /> : <Play className="mr-2 h-4 w-4" />}
+                    {running ? "Pause" : "Run"}
+                  </Button>
+                  <Button variant="outline" onClick={() => reset()} className="rounded-2xl">
+                    <RotateCcw className="mr-2 h-4 w-4" /> Reset
+                  </Button>
+                  <Button variant={showTrail ? "default" : "outline"} onClick={() => setShowTrail(!showTrail)} className="rounded-2xl">Trail</Button>
+                  <Button variant={showGhost ? "default" : "outline"} onClick={() => setShowGhost(!showGhost)} className="rounded-2xl">Ghost</Button>
+                </div>
+              </div>
+              <canvas ref={canvasRef} className="h-[610px] w-full" />
+            </CardContent>
+          </Card>
+
+          <div className="space-y-5">
+            <Card className="border-slate-800 bg-slate-900/80 shadow-2xl">
+              <CardContent className="space-y-5 p-5">
+                <div>
+                  <h2 className="text-xl font-bold">Supply-chain levers</h2>
+                  <p className="mt-1 text-sm text-slate-400">Use these controls as business analogues, not exact operational formulae.</p>
+                </div>
+                <SliderRow label="θ₁ Initial demand deviation" sub="Starting market deviation from expected baseline" value={params.theta1} min={-170} max={170} param="theta1" unit="°" />
+                <SliderRow label="θ₂ Initial supply response" sub="Starting operational reaction to demand" value={params.theta2} min={-170} max={170} param="theta2" unit="°" />
+                <SliderRow label="Demand arm length" sub="Lead time / signal travel distance" value={params.l1} min={70} max={230} param="l1" />
+                <SliderRow label="Supply arm length" sub="Response lag through production, procurement, logistics" value={params.l2} min={70} max={230} param="l2" />
+                <SliderRow label="Demand mass" sub="Demand volume / market weight" value={params.m1} min={5} max={40} param="m1" />
+                <SliderRow label="Supply mass" sub="Capacity burden / inventory inertia" value={params.m2} min={5} max={45} param="m2" />
+                <SliderRow label="Damping" sub="Visibility, collaboration, buffers, governance" value={params.damping} min={0} max={0.04} step={0.001} param="damping" />
+              </CardContent>
+            </Card>
+
+            <Card className="border-slate-800 bg-slate-900/80 shadow-2xl">
+              <CardContent className="space-y-5 p-5">
+                <h2 className="text-xl font-bold">Instability levers</h2>
+                <SliderRow label="Coupling strength" sub="How strongly demand decisions move supply decisions" value={params.coupling} min={0.2} max={2.5} step={0.05} param="coupling" />
+                <SliderRow label="Demand shock" sub="Promotion, macro shift, competitor action, sudden event" value={params.demandShock} min={-50} max={80} step={1} param="demandShock" unit="%" />
+                <SliderRow label="Supply lag amplifier" sub="Extra delay/inertia in supply response" value={params.supplyLag} min={0} max={120} step={1} param="supplyLag" unit="%" />
+                <SliderRow label="Response sensitivity" sub="How aggressively supply reacts to demand movement" value={params.sensitivity} min={0.2} max={3} step={0.05} param="sensitivity" />
+              </CardContent>
+            </Card>
+          </div>
+        </div>
+
+        <Card className="border-slate-800 bg-slate-900/80 shadow-2xl">
+          <CardContent className="grid gap-4 p-5 md:grid-cols-4">
+            <div className="rounded-2xl bg-slate-800/80 p-4">
+              <div className="text-sm font-bold text-blue-200">θ₁</div>
+              <div className="mt-1 text-sm text-slate-300">Demand deviation from baseline. Low θ₁ means demand is near plan; high θ₁ means market fundamentals have shifted.</div>
+            </div>
+            <div className="rounded-2xl bg-slate-800/80 p-4">
+              <div className="text-sm font-bold text-orange-200">θ₂</div>
+              <div className="mt-1 text-sm text-slate-300">Supply reaction. If θ₂ becomes much larger than θ₁, the system is overreacting — a bullwhip-style behaviour.</div>
+            </div>
+            <div className="rounded-2xl bg-slate-800/80 p-4">
+              <div className="text-sm font-bold text-emerald-200">Damping</div>
+              <div className="mt-1 text-sm text-slate-300">Visibility, governance, collaboration, flexible capacity and shorter lead times reduce uncontrolled oscillation.</div>
+            </div>
+            <div className="rounded-2xl bg-slate-800/80 p-4">
+              <div className="text-sm font-bold text-purple-200">Ghost pendulum</div>
+              <div className="mt-1 text-sm text-slate-300">A slightly different starting state. When it diverges, you are seeing sensitivity to initial conditions.</div>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}
